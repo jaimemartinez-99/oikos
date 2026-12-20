@@ -1,6 +1,6 @@
 import React, {useId, useRef, useState} from 'react';
 import {useQuery, useQueryClient} from '@tanstack/react-query';
-import {Plus} from 'lucide-react';
+import {Pencil, Plus, Trash2} from 'lucide-react';
 import {supabase, supabaseReady} from './supabase';
 import './wishlist.css';
 
@@ -14,8 +14,7 @@ function productUrl(value) {
   return null;
 }
 
-function MemberList({member, items, onAdd}) {
-  const headingId = useId();
+function WishForm({item, onSave, onCancel}) {
   const draftId = useRef(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -34,11 +33,16 @@ function MemberList({member, items, onAdd}) {
 
     setSaving(true);
     setError('');
-    draftId.current ??= crypto.randomUUID();
     try {
-      await onAdd({id: draftId.current, member_id: member.user_id || member.display_name, name, url});
-      form.reset();
-      draftId.current = null;
+      if (item) {
+        await onSave({name, url});
+        onCancel();
+      } else {
+        draftId.current ??= crypto.randomUUID();
+        await onSave({id: draftId.current, name, url});
+        form.reset();
+        draftId.current = null;
+      }
     } catch {
       setError('No se pudo guardar el deseo. Vuelve a intentarlo.');
     } finally {
@@ -46,22 +50,66 @@ function MemberList({member, items, onAdd}) {
     }
   }
 
+  return <form onSubmit={submit} onChange={() => { draftId.current = null; setError(''); }}>
+    <label>{item ? 'Nombre del producto' : 'Producto deseado'}
+      <input name="product" defaultValue={item?.name} required disabled={saving} autoFocus={Boolean(item)}/>
+    </label>
+    <label>Enlace (opcional)
+      <input name="link" type="url" placeholder="https://…" defaultValue={item?.url ?? ''} disabled={saving}/>
+    </label>
+    <div className="wish-actions">
+      <button disabled={saving}>
+        {!item && <Plus size={16} aria-hidden="true"/>}
+        {saving ? 'Guardando…' : item ? 'Guardar' : 'Añadir'}
+      </button>
+      {item && <button type="button" className="icon" disabled={saving} onClick={onCancel}>Cancelar</button>}
+    </div>
+    {error && <p className="danger" role="alert">{error}</p>}
+  </form>;
+}
+
+function WishItem({item, onUpdate, onDelete}) {
+  const [editing, setEditing] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState('');
+  const href = productUrl(item.url);
+
+  async function remove() {
+    if (!window.confirm(`¿Eliminar «${item.name}» de la lista de deseos?`)) return;
+    setDeleting(true);
+    setError('');
+    try {
+      await onDelete(item.id);
+    } catch {
+      setError('No se pudo eliminar el deseo. Vuelve a intentarlo.');
+    } finally {
+      setDeleting(false);
+    }
+  }
+
+  return <li>
+    {editing ? <WishForm item={item} onSave={changes => onUpdate(item.id, changes)} onCancel={() => setEditing(false)}/>
+      : <div className="wish-item">
+        <span>{href ? <a href={href} target="_blank" rel="noopener noreferrer">{item.name}</a> : item.name}</span>
+        <div className="wish-actions">
+          <button type="button" className="icon" title="Editar" aria-label={`Editar ${item.name}`} disabled={deleting}
+            onClick={() => { setError(''); setEditing(true); }}><Pencil size={16} aria-hidden="true"/></button>
+          <button type="button" className="icon danger" title="Eliminar" aria-label={`Eliminar ${item.name}`} disabled={deleting}
+            onClick={remove}><Trash2 size={16} aria-hidden="true"/></button>
+        </div>
+      </div>}
+    {error && <p className="danger" role="alert">{error}</p>}
+  </li>;
+}
+
+function MemberList({member, items, onAdd, onUpdate, onDelete}) {
+  const headingId = useId();
   return <section className="card wish-list" aria-labelledby={headingId}>
     <h2 id={headingId}>{member.display_name}</h2>
-    <form onSubmit={submit} onChange={() => { draftId.current = null; setError(''); }}>
-      <label>Producto deseado<input name="product" required disabled={saving}/></label>
-      <label>Enlace (opcional)<input name="link" type="url" placeholder="https://…" disabled={saving}/></label>
-      <button disabled={saving}><Plus size={16} aria-hidden="true"/>{saving ? 'Guardando…' : 'Añadir'}</button>
-      {error && <p className="danger" role="alert">{error}</p>}
-    </form>
-    {items.length ? <ul>
-      {items.map(item => {
-        const href = productUrl(item.url);
-        return <li key={item.id}>{href
-          ? <a href={href} target="_blank" rel="noopener noreferrer">{item.name}</a>
-          : item.name}</li>;
-      })}
-    </ul> : <p className="empty">Aún no hay deseos.</p>}
+    <WishForm onSave={item => onAdd({...item, member_id: member.user_id || member.display_name})}/>
+    {items.length ? <ul>{items.map(item =>
+      <WishItem key={item.id} item={item} onUpdate={onUpdate} onDelete={onDelete}/>
+    )}</ul> : <p className="empty">Aún no hay deseos.</p>}
   </section>;
 }
 
@@ -91,6 +139,30 @@ export default function Wishlist({data, save}) {
     await client.invalidateQueries({queryKey});
   }
 
+  async function updateItem(id, changes) {
+    if (!supabaseReady) {
+      save(previous => ({...previous, wishes: (previous.wishes || []).map(item =>
+        item.id === id ? {...item, ...changes} : item
+      )}));
+      return;
+    }
+    const {error} = await supabase.from('wishlist_items').update(changes)
+      .eq('household_id', data.householdId).eq('id', id).select('id').single();
+    if (error) throw error;
+    await client.invalidateQueries({queryKey});
+  }
+
+  async function deleteItem(id) {
+    if (!supabaseReady) {
+      save(previous => ({...previous, wishes: (previous.wishes || []).filter(item => item.id !== id)}));
+      return;
+    }
+    const {error} = await supabase.from('wishlist_items').delete()
+      .eq('household_id', data.householdId).eq('id', id);
+    if (error) throw error;
+    await client.invalidateQueries({queryKey});
+  }
+
   const items = supabaseReady ? wishes.data : data.wishes || [];
   return <section>
     <div className="page-title"><h1>Lista de deseos</h1></div>
@@ -99,7 +171,8 @@ export default function Wishlist({data, save}) {
     </p> : items ? <div className="wish-grid">
       {data.members.map(member => {
         const id = member.user_id || member.display_name;
-        return <MemberList key={id} member={member} items={items.filter(item => item.member_id === id)} onAdd={addItem}/>;
+        return <MemberList key={id} member={member} items={items.filter(item => item.member_id === id)}
+          onAdd={addItem} onUpdate={updateItem} onDelete={deleteItem}/>;
       })}
     </div> : <p role="status">Cargando deseos…</p>}
   </section>;
